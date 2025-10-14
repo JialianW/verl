@@ -148,9 +148,19 @@ class Worker(WorkerHelper):
 
         import torch
         from packaging import version
+        
         ###
         # [SUPPORT AMD: torch]
-        if torch.cuda.is_available() and "AMD" in get_torch_device().get_device_name() and version.parse(ray.__version__) < version.parse("2.45.0"):
+        # For Ray >= 2.45.0 with RAY_EXPERIMENTAL_NOSET_HIP_VISIBLE_DEVICES=1,
+        # we need to set the device early before any CUDA operations
+        if os.getenv("RAY_EXPERIMENTAL_NOSET_HIP_VISIBLE_DEVICES") == "1":
+            ray_local_rank = os.environ.get("RAY_LOCAL_RANK")
+            if ray_local_rank is not None:
+                os.environ["LOCAL_RANK"] = ray_local_rank
+                # Set device immediately before any CUDA initialization
+                get_torch_device().set_device(int(ray_local_rank))
+        elif torch.cuda.is_available() and "AMD" in get_torch_device().get_device_name() and version.parse(ray.__version__) < version.parse("2.45.0"):
+            # For Ray < 2.45.0 AMD support
             os.environ["CUDA_VISIBLE_DEVICES"] = os.environ.get("ROCR_VISIBLE_DEVICES")
             os.environ["LOCAL_RANK"] = os.environ.get("RAY_LOCAL_RANK")
         ###
@@ -188,8 +198,10 @@ class Worker(WorkerHelper):
 
         ###
         # [SUPPORT AMD: torch]
+        # For Ray < 2.45.0, set device after store configuration
         if torch.cuda.is_available() and "AMD" in get_torch_device().get_device_name() and version.parse(ray.__version__) < version.parse("2.45.0"):
-            get_torch_device().set_device(int(cuda_visible_devices))
+            if cuda_visible_devices is not None:
+                get_torch_device().set_device(int(cuda_visible_devices))
         ###
 
         self.fused_worker_dict = {}

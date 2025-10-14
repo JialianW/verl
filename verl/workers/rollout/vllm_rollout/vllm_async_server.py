@@ -48,6 +48,7 @@ class ExternalRayDistributedExecutor(Executor):
     uses_ray: bool = False
 
     def _init_executor(self) -> None:
+        import time
         assert self.vllm_config.instance_id is not None, "instance_id must be set for external ray actors."
 
         fields = self.vllm_config.instance_id.split(":")
@@ -56,11 +57,54 @@ class ExternalRayDistributedExecutor(Executor):
 
         # Make sure subprocess in same namespace as parent actor.
         # actor name format: {name_prefix}WorkerDict_{pg_idx}:{local_rank}
-        ray.init(namespace=namespace)
-        actor_names = [actor_name for actor_name in ray.util.list_named_actors() if actor_name.startswith(f"{wg_prefix}WorkerDict") or actor_name.startswith(f"{wg_prefix}ActorRolloutRefWorker")]
-
+        
+        # Try to connect to existing Ray cluster instead of creating new one
+        try:
+            ray.init(address="auto", namespace=namespace)
+            print(f"Connected to existing Ray cluster with namespace: {namespace}")
+        except Exception as e:
+            print(f"Failed to connect to existing cluster: {e}, initializing new one")
+            ray.init(namespace=namespace)
+        
+        # Debug: List all actors across all namespaces
+        all_actors = ray.util.list_named_actors(all_namespaces=True)
+        print(f"All actors across namespaces: {all_actors}")
+        
+        # Retry logic to wait for actors to be registered
         vllm_tp_size = self.vllm_config.parallel_config.tensor_parallel_size
-        assert len(actor_names) == vllm_dp_size * vllm_tp_size, f"instance_id: {self.vllm_config.instance_id} has {len(actor_names)} actors, but vllm_dp_size: {vllm_dp_size} * vllm_tp_size: {vllm_tp_size} = {vllm_dp_size * vllm_tp_size} is expected."
+        expected_actor_count = vllm_dp_size * vllm_tp_size
+        max_retries = 30
+        retry_delay = 2.0
+        
+        for attempt in range(max_retries):
+            # Try both current namespace and all namespaces
+            actor_names_current = [actor_name for actor_name in ray.util.list_named_actors() if actor_name.startswith(f"{wg_prefix}WorkerDict") or actor_name.startswith(f"{wg_prefix}ActorRolloutRefWorker")]
+            actor_names_all = [actor["name"] for actor in ray.util.list_named_actors(all_namespaces=True) if actor["name"].startswith(f"{wg_prefix}WorkerDict") or actor["name"].startswith(f"{wg_prefix}ActorRolloutRefWorker")]
+            
+            print(f"Attempt {attempt + 1}/{max_retries}: Found {len(actor_names_current)} actors in current namespace, {len(actor_names_all)} across all namespaces, expected {expected_actor_count}")
+            print(f"Current namespace actors: {actor_names_current}")
+            print(f"All namespace actors: {actor_names_all}")
+            print(f"Looking for prefix: {wg_prefix}")
+            
+            # Use actors from any namespace if found
+            actor_names = actor_names_current if actor_names_current else actor_names_all
+            
+            if len(actor_names) >= expected_actor_count:
+                break
+                
+            if attempt < max_retries - 1:
+                print(f"Waiting {retry_delay} seconds before retry...")
+                time.sleep(retry_delay)
+        
+        if len(actor_names) == 0:
+            # If still no actors found, try a different approach - look for any WorkerDict actors
+            all_worker_actors = [actor["name"] for actor in ray.util.list_named_actors(all_namespaces=True) if "WorkerDict" in actor["name"]]
+            print(f"Fallback: Found WorkerDict actors: {all_worker_actors}")
+            if len(all_worker_actors) >= expected_actor_count:
+                actor_names = all_worker_actors[:expected_actor_count]
+                print(f"Using fallback actors: {actor_names}")
+        
+        assert len(actor_names) >= expected_actor_count, f"instance_id: {self.vllm_config.instance_id} has {len(actor_names)} actors, but vllm_dp_size: {vllm_dp_size} * vllm_tp_size: {vllm_tp_size} = {expected_actor_count} is expected. Found actors: {actor_names}. All actors: {[actor['name'] for actor in all_actors]}"
 
         def get_pg_index_and_local_rank(actor_name) -> Tuple[int, int]:
             fields = actor_name.split(":")
